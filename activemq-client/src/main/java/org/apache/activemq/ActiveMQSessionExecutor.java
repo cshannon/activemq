@@ -109,7 +109,7 @@ public class ActiveMQSessionExecutor implements Task {
                                 }
                                 TaskRunner runner = factory.createTaskRunner(this,
                                         "ActiveMQ Session: " + session.getSessionId());
-                                if (virtualWorkerStopped && runner instanceof TaskRunner.Virtual) {
+                                if (virtualWorkerStopped && runner.isVirtual()) {
                                     return;
                                 }
                                 this.taskRunner = runner;
@@ -193,7 +193,7 @@ public class ActiveMQSessionExecutor implements Task {
     void stopVirtualWorker() {
         synchronized (messageQueue.getMutex()) {
             virtualWorkerStopped = true;
-            if (taskRunner instanceof TaskRunner.Virtual runner) {
+            if (taskRunner instanceof TaskRunner.ThreadPerRunner runner && runner.isVirtual()) {
                 runner.requestShutdown();
             }
         }

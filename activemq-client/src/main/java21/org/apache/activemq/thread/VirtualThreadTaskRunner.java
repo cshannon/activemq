@@ -34,7 +34,7 @@ import org.slf4j.LoggerFactory;
  * for tasks that go idle every few iterations, such as dispatch queues
  * with rapidly acking consumers. One thread per runner avoids the creation cost.
  */
-class VirtualThreadTaskRunner implements TaskRunner.Virtual, Runnable {
+class VirtualThreadTaskRunner implements TaskRunner.ThreadPerRunner, Runnable {
 
     private static final Logger LOG = LoggerFactory.getLogger(VirtualThreadTaskRunner.class);
 
@@ -123,6 +123,11 @@ class VirtualThreadTaskRunner implements TaskRunner.Virtual, Runnable {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public boolean isVirtual() {
+        return true;
     }
 
     @Override

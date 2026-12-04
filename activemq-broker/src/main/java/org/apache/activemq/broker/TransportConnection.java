@@ -1140,7 +1140,8 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     }
 
     boolean hasVirtualDispatcher() {
-        return taskRunner instanceof TaskRunner.Virtual;
+        TaskRunner runner = taskRunner;
+        return runner != null && runner.isVirtual();
     }
 
     TransportAcceptListener getConnectorAcceptListener() {
@@ -1263,7 +1264,8 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             } catch (Throwable t) {
                 // Signal the dispatcher without running doStop() here: this caller may
                 // hold the service read lock, which doStop() would need to acquire for writing.
-                if (t instanceof RejectedExecutionException && taskRunner instanceof TaskRunner.Virtual runner) {
+                if (t instanceof RejectedExecutionException
+                        && taskRunner instanceof TaskRunner.ThreadPerRunner runner && runner.isVirtual()) {
                     runner.requestShutdown();
                 }
                 LOG.warn("Cannot create async transport stopper thread. This exception is ignored. Not waiting for stop to complete", t);

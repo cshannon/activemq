@@ -334,7 +334,7 @@ public class VMTransport implements Transport, Task {
                     }
                     taskRunner = result = factory.createTaskRunner(this, name);
                     // Stop can miss a runner created after its snapshot. Recheck after publication.
-                    if (result instanceof TaskRunner.Virtual runner && disposed.get()) {
+                    if (result instanceof TaskRunner.ThreadPerRunner runner && runner.isVirtual() && disposed.get()) {
                         runner.requestShutdown();
                         taskRunner = null;
                         taskRunnerFactory = null;

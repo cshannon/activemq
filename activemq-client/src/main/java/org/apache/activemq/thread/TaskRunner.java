@@ -26,8 +26,13 @@ public interface TaskRunner {
     void shutdown() throws InterruptedException;
     void shutdown(long timeout) throws InterruptedException;
 
-    interface Virtual extends TaskRunner {
-        // Signal termination without waiting for an in-flight iteration.
+    default boolean isVirtual() {
+        return false;
+    }
+
+    /** A runner that uses its own worker thread instead of borrowing from a pool. */
+    interface ThreadPerRunner extends TaskRunner {
+        /** Signals shutdown without waiting for an in-flight iteration. */
         void requestShutdown();
     }
 }

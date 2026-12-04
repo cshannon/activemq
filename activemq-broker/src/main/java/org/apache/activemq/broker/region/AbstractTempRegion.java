@@ -83,9 +83,9 @@ public abstract class AbstractTempRegion extends AbstractRegion {
             if (doCacheTempDestinations) {
                 synchronized (this) {
                     // Cached destinations aren't in the active region, so super.stop() misses them.
-                    // Close the cache to virtual workers under the same lock used to insert them.
+                    // Reject late insertions of these destinations under the same lock.
                     cacheStopped = true;
-                    cachedDestinations.values().removeIf(AbstractRegion::stopVirtualWorker);
+                    cachedDestinations.values().removeIf(AbstractRegion::requestWorkerShutdown);
                 }
             }
         }
@@ -106,7 +106,7 @@ public abstract class AbstractTempRegion extends AbstractRegion {
             Destination dest) throws Exception {
         // add to cache
         if (this.doCacheTempDestinations) {
-            if (cacheStopped && stopVirtualWorker(dest)) {
+            if (cacheStopped && requestWorkerShutdown(dest)) {
                 return;
             }
             cachedDestinations.put(new CachedDestination(dest

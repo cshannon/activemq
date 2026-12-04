@@ -165,7 +165,7 @@ public abstract class AbstractRegion implements Region {
                         dest.start();
                         addSubscriptionsForDestination(context, dest);
                     } catch (Exception | Error e) {
-                        stopVirtualWorker(dest);
+                        requestWorkerShutdown(dest);
                         throw e;
                     }
                     destinations.put(destination, dest);
@@ -184,13 +184,13 @@ public abstract class AbstractRegion implements Region {
 
     // Failure cleanup may hold the region lock. Signal without waiting: a worker can
     // need that lock to route a message to a dead-letter queue before it exits.
-    static boolean stopVirtualWorker(Destination dest) {
+    static boolean requestWorkerShutdown(Destination dest) {
         while (dest instanceof org.apache.activemq.broker.region.DestinationFilter filter) {
             dest = filter.getNext();
         }
         TaskRunner taskRunner = dest instanceof Queue queue ? queue.taskRunner
                 : dest instanceof Topic topic ? topic.getTaskRunner() : null;
-        if (taskRunner instanceof TaskRunner.Virtual runner) {
+        if (taskRunner instanceof TaskRunner.ThreadPerRunner runner) {
             runner.requestShutdown();
             return true;
         }
@@ -325,7 +325,7 @@ public abstract class AbstractRegion implements Region {
                         ((Queue) dest).purge();
                     }
                 } catch (Exception | Error e) {
-                    stopVirtualWorker(dest);
+                    requestWorkerShutdown(dest);
                     throw e;
                 }
                 dispose(context, dest);
@@ -725,7 +725,7 @@ public abstract class AbstractRegion implements Region {
         try {
             dest.dispose(context);
         } catch (Exception | Error e) {
-            stopVirtualWorker(dest);
+            requestWorkerShutdown(dest);
             throw e;
         }
         dest.stop();

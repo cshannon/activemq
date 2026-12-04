@@ -22,7 +22,7 @@ import org.slf4j.LoggerFactory;
 /**
  *
  */
-class DedicatedTaskRunner implements TaskRunner {
+class DedicatedTaskRunner implements TaskRunner.ThreadPerRunner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DedicatedTaskRunner.class);
     private final Task task;
@@ -74,9 +74,7 @@ class DedicatedTaskRunner implements TaskRunner {
     public void shutdown(long timeout) throws InterruptedException {
         LOG.trace("Shutdown timeout: {} task: {}", timeout, task);
         synchronized (mutex) {
-            shutdown = true;
-            pending = true;
-            mutex.notifyAll();
+            signalShutdown();
 
             // Wait till the thread stops ( no need to wait if shutdown
             // is called from thread that is shutting down)
@@ -84,6 +82,19 @@ class DedicatedTaskRunner implements TaskRunner {
                 mutex.wait(timeout);
             }
         }
+    }
+
+    @Override
+    public void requestShutdown() {
+        synchronized (mutex) {
+            signalShutdown();
+        }
+    }
+
+    private void signalShutdown() {
+        shutdown = true;
+        pending = true;
+        mutex.notifyAll();
     }
 
     /**

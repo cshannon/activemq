@@ -17,6 +17,7 @@
 package org.apache.activemq.broker;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -42,12 +43,25 @@ import org.apache.activemq.command.ActiveMQTempQueue;
 import org.apache.activemq.command.ConnectionId;
 import org.junit.After;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
+@RunWith(Parameterized.class)
 public class VirtualThreadDestinationLifecycleTest {
     private static final ActiveMQQueue SOURCE = new ActiveMQQueue("source");
+    private final boolean virtual;
     private final CompletableFuture<Thread> worker = new CompletableFuture<>();
     private BrokerService broker;
     private RegionBroker regionBroker;
+
+    @Parameterized.Parameters(name = "virtual={0}")
+    public static Object[] runnerTypes() {
+        return new Object[] {true, false};
+    }
+
+    public VirtualThreadDestinationLifecycleTest(boolean virtual) {
+        this.virtual = virtual;
+    }
 
     @After
     public void stopBroker() throws Exception {
@@ -135,7 +149,7 @@ public class VirtualThreadDestinationLifecycleTest {
 
     private Thread activeWorker() throws Exception {
         Thread thread = worker.get(5, SECONDS);
-        assertTrue("Expected a virtual queue worker", (Boolean) Thread.class.getMethod("isVirtual").invoke(thread));
+        assertEquals("Unexpected queue worker thread type", virtual, Thread.class.getMethod("isVirtual").invoke(thread));
         return thread;
     }
 
@@ -156,7 +170,7 @@ public class VirtualThreadDestinationLifecycleTest {
         }
     }
 
-    private static BrokerService newBroker(String name) {
+    private BrokerService newBroker(String name) {
         BrokerService service = new BrokerService();
         service.setBrokerName(name);
         service.setPersistent(false);
@@ -164,7 +178,8 @@ public class VirtualThreadDestinationLifecycleTest {
         service.setUseShutdownHook(false);
         service.setAdvisorySupport(false);
         service.setUseVirtualTopics(false);
-        service.setVirtualThreadTaskRunner(true);
+        service.setDedicatedTaskRunner(!virtual);
+        service.getTaskRunnerFactory().setVirtualThreadTaskRunnerOverride(virtual);
         return service;
     }
 
