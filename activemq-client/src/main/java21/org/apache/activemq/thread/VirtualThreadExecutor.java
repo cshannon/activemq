@@ -16,9 +16,14 @@
  */
 package org.apache.activemq.thread;
 
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.activemq.annotation.Experimental;
@@ -51,6 +56,65 @@ public class VirtualThreadExecutor {
 
     private VirtualThreadExecutor() {}
 
+    static final class RunnerExecutor extends AbstractExecutorService {
+        private final ExecutorService delegate;
+        private final Set<VirtualThreadTaskRunner> runners = ConcurrentHashMap.newKeySet();
+
+        private RunnerExecutor(ThreadFactory threadFactory) {
+            delegate = Executors.newThreadPerTaskExecutor(threadFactory);
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            if (!(command instanceof VirtualThreadTaskRunner runner)) {
+                delegate.execute(command);
+                return;
+            }
+            // Register before submission so shutdown sees every accepted runner.
+            runners.add(runner);
+            try {
+                delegate.execute(runner);
+            } catch (RuntimeException | Error e) {
+                runners.remove(runner);
+                throw e;
+            }
+        }
+
+        void runnerTerminated(VirtualThreadTaskRunner runner) {
+            runners.remove(runner);
+        }
+
+        @Override
+        public void shutdown() {
+            // Close submissions before signaling the registered runners. Orderly
+            // executor shutdown alone doesn't wake a worker parked between tasks.
+            delegate.shutdown();
+            runners.forEach(VirtualThreadTaskRunner::requestShutdown);
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            List<Runnable> queued = delegate.shutdownNow();
+            runners.forEach(VirtualThreadTaskRunner::requestShutdown);
+            return queued;
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return delegate.isShutdown();
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return delegate.isTerminated();
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            return delegate.awaitTermination(timeout, unit);
+        }
+    }
+
     public static ExecutorService createVirtualThreadExecutorService(final String name, final AtomicLong id, final Logger LOG) {
 
         // [AMQ-9394] NOTE: Submitted JDK feature enhancement id: 9076243 to allow AtomicLong thread id param
@@ -75,6 +139,6 @@ public class VirtualThreadExecutor {
             }
         };
 
-        return Executors.newThreadPerTaskExecutor(atomicThreadFactory); // [AMQ-9394] Same as newVirtualThreadPerTaskExecutor
+        return new RunnerExecutor(atomicThreadFactory);
     }
 }

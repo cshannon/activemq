@@ -429,11 +429,12 @@ public class FailoverTransport implements CompositeTransport {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Stopped {}", this);
                 }
+                // Stop-before-start must also prevent lazy creation of the reconnect runner.
+                disposed = true;
                 if (!started) {
                     return;
                 }
                 started = false;
-                disposed = true;
 
                 if (connectedTransport.get() != null) {
                     transportToStop = connectedTransport.getAndSet(null);

@@ -18,6 +18,8 @@ package org.apache.activemq;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import jakarta.jms.JMSException;
 import jakarta.jms.Session;
 
 import org.apache.activemq.broker.BrokerService;
@@ -114,6 +117,65 @@ public class VirtualThreadSessionTaskRunnerTest {
             } finally {
                 if (worker.isAlive()) {
                     worker.interrupt();
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testCleanupStopsLaterSessionAfterDisposalFails() throws Exception {
+        assertLaterSessionWorkerStops(false);
+    }
+
+    @Test(timeout = 30000)
+    public void testCloseStopsLaterSessionAfterStopFails() throws Exception {
+        assertLaterSessionWorkerStops(true);
+    }
+
+    private void assertLaterSessionWorkerStops(boolean close) throws Exception {
+        assumeTrue(virtual);
+        var received = new CountDownLatch(1);
+        var listenerThread = new AtomicReference<Thread>();
+        var failure = new JMSException("first session shutdown failed");
+        try (var connection = (ActiveMQConnection) factory(true).createConnection()) {
+            new ActiveMQSession(connection, connection.getNextSessionId(), Session.AUTO_ACKNOWLEDGE, true) {
+                @Override
+                protected void stop() throws JMSException {
+                    if (close) {
+                        throw failure;
+                    }
+                    super.stop();
+                }
+
+                @Override
+                public synchronized void dispose() throws JMSException {
+                    super.dispose();
+                    if (!close) {
+                        throw failure;
+                    }
+                }
+            };
+            var session = (ActiveMQSession) connection.createSession();
+            try {
+                var producer = session.createProducer(QUEUE);
+                session.createConsumer(QUEUE).setMessageListener(message -> {
+                    listenerThread.set(Thread.currentThread());
+                    received.countDown();
+                });
+                connection.start();
+                producer.send(session.createMessage());
+                assertTrue("listener never invoked", received.await(5, TimeUnit.SECONDS));
+                var worker = listenerThread.get();
+                assertSame(failure, assertThrows(JMSException.class, close ? connection::close : connection::cleanup));
+                worker.join(5000);
+                assertFalse("a later session's worker survived connection shutdown", worker.isAlive());
+            } finally {
+                if (close && connection.getTransport().isDisposed()) {
+                    // Finish local cleanup without sending to the disposed transport.
+                    connection.transportFailed(new IOException("connection already disposed"));
+                    connection.doCleanup(true);
+                } else {
+                    session.dispose();
                 }
             }
         }

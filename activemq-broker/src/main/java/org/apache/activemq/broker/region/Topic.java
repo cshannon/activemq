@@ -685,6 +685,10 @@ public class Topic extends BaseDestination implements Task {
         }
     }
 
+    TaskRunner getTaskRunner() {
+        return taskRunner;
+    }
+
     @Override
     public void stop() throws Exception {
         if (started.compareAndSet(true, false)) {

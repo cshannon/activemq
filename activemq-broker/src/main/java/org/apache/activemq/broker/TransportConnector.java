@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -91,6 +92,9 @@ public class TransportConnector implements Connector, BrokerServiceAware {
 
     LinkedList<String> peerBrokers = new LinkedList<String>();
     private AtomicBoolean started = new AtomicBoolean(false);
+    private final Object connectionLock = new Object();
+    // Each start has its own listener so outstanding accepts cannot join a restarted connector.
+    private TransportAcceptListener acceptListener;
 
     public TransportConnector() {
     }
@@ -232,10 +236,12 @@ public class TransportConnector implements Connector, BrokerServiceAware {
         brokerInfo.setPeerBrokerInfos(broker.getPeerBrokerInfos());
         brokerInfo.setFaultTolerantConfiguration(broker.isFaultTolerantConfiguration());
         brokerInfo.setBrokerURL(broker.getBrokerService().getDefaultSocketURIString());
-        getServer().setAcceptListener(new TransportAcceptListener() {
+        TransportServer transportServer = getServer();
+        TransportAcceptListener listener = new TransportAcceptListener() {
             @Override
             public void onAccept(final Transport transport) {
                 final String remoteHost = transport.getRemoteAddress();
+                TransportAcceptListener acceptingListener = this;
                 try {
                     brokerService.getTaskRunnerFactory().execute(new Runnable() {
                         @Override
@@ -243,6 +249,9 @@ public class TransportConnector implements Connector, BrokerServiceAware {
                             try {
                                 if (!brokerService.isStopping()) {
                                     Connection connection = createConnection(transport);
+                                    if (connection instanceof TransportConnection transportConnection) {
+                                        transportConnection.setConnectorAcceptListener(acceptingListener);
+                                    }
                                     connection.start();
                                 } else {
                                     throw new BrokerStoppedException("Broker " + brokerService + " is being stopped");
@@ -272,10 +281,14 @@ public class TransportConnector implements Connector, BrokerServiceAware {
                     LOG.debug("Reason: {}", error.getMessage(), error);
                 }
             }
-        });
+        };
         installTransportConnectorPolicy();
-        getServer().setBrokerInfo(brokerInfo);
-        getServer().start();
+        synchronized (connectionLock) {
+            acceptListener = listener;
+        }
+        transportServer.setAcceptListener(listener);
+        transportServer.setBrokerInfo(brokerInfo);
+        transportServer.start();
 
         DiscoveryAgent da = getDiscoveryAgent();
         if (da != null) {
@@ -315,8 +328,15 @@ public class TransportConnector implements Connector, BrokerServiceAware {
             this.statusDector.stop();
         }
 
-        for (TransportConnection connection : connections) {
-            ss.stop(connection);
+        Iterator<TransportConnection> connectionSnapshot;
+        synchronized (connectionLock) {
+            acceptListener = null;
+            // A virtual dispatcher must either reach this snapshot or be stopped on rejection.
+            connectionSnapshot = connections.iterator();
+        }
+
+        while (connectionSnapshot.hasNext()) {
+            ss.stop(connectionSnapshot.next());
         }
         server = null;
         started.set(false);
@@ -392,7 +412,22 @@ public class TransportConnector implements Connector, BrokerServiceAware {
     }
 
     public void onStarted(TransportConnection connection) {
-        connections.add(connection);
+        synchronized (connectionLock) {
+            if (connection.hasVirtualDispatcher()) {
+                checkAccepting(connection.getConnectorAcceptListener());
+            }
+            connections.add(connection);
+        }
+    }
+
+    private void checkAccepting(TransportAcceptListener listener) {
+        TransportAcceptListener activeListener = acceptListener;
+        if (activeListener == null || (listener != null && activeListener != listener)) {
+            throw new BrokerStoppedException("Transport connector is not accepting connections");
+        }
+        if (brokerService.isStopping()) {
+            throw new BrokerStoppedException("Broker " + brokerService + " is being stopped");
+        }
     }
 
     public void onStopped(TransportConnection connection) {

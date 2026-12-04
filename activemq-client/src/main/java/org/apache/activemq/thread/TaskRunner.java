@@ -25,4 +25,9 @@ public interface TaskRunner {
     void wakeup() throws InterruptedException;
     void shutdown() throws InterruptedException;
     void shutdown(long timeout) throws InterruptedException;
+
+    interface Virtual extends TaskRunner {
+        // Signal termination without waiting for an in-flight iteration.
+        void requestShutdown();
+    }
 }

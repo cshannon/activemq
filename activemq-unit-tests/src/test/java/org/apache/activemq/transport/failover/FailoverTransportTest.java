@@ -29,6 +29,7 @@ import org.apache.activemq.command.MessageAck;
 import org.apache.activemq.command.RemoveInfo;
 import org.apache.activemq.command.ShutdownInfo;
 import org.apache.activemq.state.ConnectionStateTracker;
+import org.apache.activemq.transport.DefaultTransportListener;
 import org.apache.activemq.transport.Transport;
 import org.apache.activemq.transport.TransportFactory;
 import org.apache.activemq.transport.TransportListener;
@@ -52,6 +53,17 @@ public class FailoverTransportTest {
         if (transport != null) {
             transport.stop();
         }
+    }
+
+    @Test(timeout = 30000)
+    public void testStopBeforeStartPreventsReconnect() throws Exception {
+        transport = TransportFactory.connect(new URI("failover:(tcp://localhost:1)?startupMaxReconnectAttempts=1"));
+        transport.setTransportListener(new DefaultTransportListener());
+
+        transport.stop();
+
+        transport.start();
+        assertTrue(transport.isDisposed());
     }
 
     @Test(timeout = 30000)

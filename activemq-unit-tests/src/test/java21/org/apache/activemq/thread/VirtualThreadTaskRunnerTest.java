@@ -110,6 +110,7 @@ public class VirtualThreadTaskRunnerTest {
         }, "factory-check");
         try {
             assertEquals("VirtualThreadTaskRunner", runner.getClass().getSimpleName());
+            runner.wakeup();
             assertTrue(ran.await(5, TimeUnit.SECONDS));
             assertTrue("task should run on a virtual thread", virtual.get());
         } finally {
@@ -257,6 +258,7 @@ public class VirtualThreadTaskRunnerTest {
             iterations.incrementAndGet();
             return true;
         }, "busy");
+        runner.wakeup();
         within(5000, () -> iterations.get() > 0, "task to start");
         var elapsed = timedShutdown(runner, 10000);
         assertTrue("shutdown of a busy runner took " + elapsed + "ms", elapsed < 5000);
@@ -277,6 +279,7 @@ public class VirtualThreadTaskRunnerTest {
             }
             return false;
         }, "blocking-noarg");
+        runner.wakeup();
         assertTrue(iterating.await(5, TimeUnit.SECONDS));
         var stopper = new Thread(() -> {
             try {
@@ -299,11 +302,22 @@ public class VirtualThreadTaskRunnerTest {
 
     @Test(timeout = 30000)
     public void testNeverWokenRunnerShutsDownPromptly() throws Exception {
-        var runner = factory.createTaskRunner(() -> false, "never-woken");
-        // give the parked thread time to start and park
-        Thread.sleep(100);
-        var elapsed = timedShutdown(runner, 5000);
-        assertTrue("shutdown of a parked runner took " + elapsed + "ms", elapsed < 2500);
+        var ran = new AtomicBoolean();
+        var runner = factory.createTaskRunner(() -> {
+            ran.set(true);
+            return false;
+        }, "never-woken");
+        var executor = factory.getExecutor();
+        try {
+            // The factory can stop even if an owner never woke or stopped its runner.
+            factory.shutdown();
+            assertTrue("unused runner prevented executor termination", executor.awaitTermination(5, TimeUnit.SECONDS));
+            runner.shutdown();
+            runner.wakeup();
+            assertFalse("task ran without a wakeup before shutdown", ran.get());
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test(timeout = 30000)
@@ -319,6 +333,7 @@ public class VirtualThreadTaskRunnerTest {
                 successes.incrementAndGet();
                 return false;
             }, "failing");
+            runner.wakeup();
             // a failed task is run again without waiting for a wakeup
             within(5000, () -> successes.get() == 1, "task to run again after failing");
             // and the runner still serves wakeups afterwards
@@ -338,10 +353,11 @@ public class VirtualThreadTaskRunnerTest {
         var appender = CapturingAppender.attach();
         try {
             var taskThread = new AtomicReference<Thread>();
-            factory.createTaskRunner(() -> {
+            var runner = factory.createTaskRunner(() -> {
                 taskThread.set(Thread.currentThread());
                 return false;
             }, "interrupted");
+            runner.wakeup();
             within(5000, () -> taskThread.get() != null && taskThread.get().getState() == Thread.State.WAITING,
                     "task to park");
             factory.shutdownNow();
@@ -355,12 +371,34 @@ public class VirtualThreadTaskRunnerTest {
     }
 
     @Test(timeout = 30000)
+    public void testFactoryShutdownReleasesIdleRunner() throws Exception {
+        var taskThread = new AtomicReference<Thread>();
+        var runner = factory.createTaskRunner(() -> {
+            taskThread.set(Thread.currentThread());
+            return false;
+        }, "orderly-shutdown");
+        var executor = factory.getExecutor();
+        try {
+            runner.wakeup();
+            within(5000, () -> taskThread.get() != null && taskThread.get().getState() == Thread.State.WAITING,
+                    "task to park");
+            factory.shutdown();
+            assertTrue("parked runner prevented orderly shutdown", executor.awaitTermination(5, TimeUnit.SECONDS));
+            taskThread.get().join(5000);
+            assertFalse("virtual worker survived executor shutdown", taskThread.get().isAlive());
+        } finally {
+            runner.shutdown(1000);
+        }
+    }
+
+    @Test(timeout = 30000)
     public void testThreadReleasedAfterShutdown() throws Exception {
         var taskThread = new AtomicReference<Thread>();
         var runner = factory.createTaskRunner(() -> {
             taskThread.set(Thread.currentThread());
             return false;
         }, "release");
+        runner.wakeup();
         within(5000, () -> taskThread.get() != null, "task to start");
         runner.shutdown(5000);
         var weak = new WeakReference<>(taskThread.getAndSet(null));

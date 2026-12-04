@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -97,6 +98,7 @@ import org.apache.activemq.transport.DefaultTransportListener;
 import org.apache.activemq.transport.ResponseCorrelator;
 import org.apache.activemq.transport.TransmitCallback;
 import org.apache.activemq.transport.Transport;
+import org.apache.activemq.transport.TransportAcceptListener;
 import org.apache.activemq.transport.TransportDisposedIOException;
 import org.apache.activemq.util.ExceptionUtils;
 import org.apache.activemq.ActiveMQMessageFormatException;
@@ -127,6 +129,7 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     protected final AtomicReference<Throwable> transportException = new AtomicReference<>();
     protected AtomicBoolean dispatchStopped = new AtomicBoolean(false);
     private final Transport transport;
+    private TransportAcceptListener connectorAcceptListener;
     private MessageAuthorizationPolicy messageAuthorizationPolicy;
     private WireFormatInfo wireFormatInfo;
     // Cached connector URI for the MDC tag; connector.getUri() is stable once started.
@@ -1136,6 +1139,18 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
         return manageable;
     }
 
+    boolean hasVirtualDispatcher() {
+        return taskRunner instanceof TaskRunner.Virtual;
+    }
+
+    TransportAcceptListener getConnectorAcceptListener() {
+        return connectorAcceptListener;
+    }
+
+    void setConnectorAcceptListener(TransportAcceptListener connectorAcceptListener) {
+        this.connectorAcceptListener = connectorAcceptListener;
+    }
+
     @Override
     public void start() throws Exception {
         if (status.compareAndSet(NEW, STARTING)) {
@@ -1246,6 +1261,11 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
                     }
                 });
             } catch (Throwable t) {
+                // Signal the dispatcher without running doStop() here: this caller may
+                // hold the service read lock, which doStop() would need to acquire for writing.
+                if (t instanceof RejectedExecutionException && taskRunner instanceof TaskRunner.Virtual runner) {
+                    runner.requestShutdown();
+                }
                 LOG.warn("Cannot create async transport stopper thread. This exception is ignored. Not waiting for stop to complete", t);
                 stopped.countDown();
             }

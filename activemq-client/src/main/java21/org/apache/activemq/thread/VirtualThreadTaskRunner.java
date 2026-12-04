@@ -27,14 +27,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * TaskRunner that runs the task loop on one long-lived virtual thread.
- * The thread parks when the task has no work and wakeup() unparks it.
+ * TaskRunner that starts one virtual thread on its first wakeup. The thread
+ * parks while idle and exits when the runner or its executor shuts down.
  *
  * Creating a virtual thread per wakeup causes high thread creation rates
  * for tasks that go idle every few iterations, such as dispatch queues
  * with rapidly acking consumers. One thread per runner avoids the creation cost.
  */
-class VirtualThreadTaskRunner implements TaskRunner {
+class VirtualThreadTaskRunner implements TaskRunner.Virtual, Runnable {
 
     private static final Logger LOG = LoggerFactory.getLogger(VirtualThreadTaskRunner.class);
 
@@ -49,6 +49,7 @@ class VirtualThreadTaskRunner implements TaskRunner {
     // that arrives after iterate() returns false is seen before the park.
     private final AtomicBoolean pending = new AtomicBoolean();
     private volatile boolean shutdown;
+    private boolean submitted;
     private boolean terminated;
     private volatile Thread runningThread;
 
@@ -56,20 +57,20 @@ class VirtualThreadTaskRunner implements TaskRunner {
         this.task = task;
         this.executor = executor;
         this.maxIterationsPerRun = maxIterationsPerRun;
-        // The executor starts a virtual thread per submission. This is the
-        // only submission for this runner.
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                runningThread = Thread.currentThread();
-                try {
-                    runTask();
-                } finally {
-                    LOG.trace("Run task done: {}", task);
-                    runningThread = null;
-                }
+    }
+
+    @Override
+    public void run() {
+        runningThread = Thread.currentThread();
+        try {
+            runTask();
+        } finally {
+            runningThread = null;
+            if (executor instanceof VirtualThreadExecutor.RunnerExecutor virtualExecutor) {
+                virtualExecutor.runnerTerminated(this);
             }
-        });
+            LOG.trace("Run task done: {}", task);
+        }
     }
 
     @Override
@@ -80,7 +81,21 @@ class VirtualThreadTaskRunner implements TaskRunner {
         if (pending.compareAndSet(false, true)) {
             lock.lock();
             try {
-                wakeupCondition.signal();
+                if (shutdown || terminated) {
+                    return;
+                }
+                if (submitted) {
+                    wakeupCondition.signal();
+                } else {
+                    submitted = true;
+                    try {
+                        executor.execute(this);
+                    } catch (RuntimeException | Error e) {
+                        submitted = false;
+                        pending.set(false);
+                        throw e;
+                    }
+                }
             } finally {
                 lock.unlock();
             }
@@ -92,11 +107,9 @@ class VirtualThreadTaskRunner implements TaskRunner {
         LOG.trace("Shutdown timeout: {} task: {}", timeout, task);
         lock.lock();
         try {
-            shutdown = true;
-            pending.set(true);
-            wakeupCondition.signal();
+            signalShutdown();
             // skip the wait when the task thread calls shutdown on itself
-            if (runningThread != Thread.currentThread() && !terminated) {
+            if (submitted && runningThread != Thread.currentThread() && !terminated) {
                 if (timeout > 0) {
                     terminationCondition.await(timeout, TimeUnit.MILLISECONDS);
                 } else {
@@ -110,6 +123,21 @@ class VirtualThreadTaskRunner implements TaskRunner {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public void requestShutdown() {
+        lock.lock();
+        try {
+            signalShutdown();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void signalShutdown() {
+        shutdown = true;
+        wakeupCondition.signal();
     }
 
     @Override

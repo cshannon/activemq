@@ -51,6 +51,7 @@ import org.apache.activemq.command.Response;
 import org.apache.activemq.filter.DestinationFilter;
 import org.apache.activemq.filter.DestinationMap;
 import org.apache.activemq.security.SecurityContext;
+import org.apache.activemq.thread.TaskRunner;
 import org.apache.activemq.thread.TaskRunnerFactory;
 import org.apache.activemq.usage.SystemUsage;
 import org.slf4j.Logger;
@@ -155,13 +156,18 @@ public abstract class AbstractRegion implements Region {
 
                     LOG.debug("{} adding destination: {}", broker.getBrokerName(), destination);
                     dest = createDestination(context, destination);
-                    // intercept if there is a valid interceptor defined
-                    DestinationInterceptor destinationInterceptor = broker.getDestinationInterceptor();
-                    if (destinationInterceptor != null) {
-                        dest = destinationInterceptor.intercept(dest);
+                    try {
+                        // intercept if there is a valid interceptor defined
+                        DestinationInterceptor destinationInterceptor = broker.getDestinationInterceptor();
+                        if (destinationInterceptor != null) {
+                            dest = destinationInterceptor.intercept(dest);
+                        }
+                        dest.start();
+                        addSubscriptionsForDestination(context, dest);
+                    } catch (Exception | Error e) {
+                        stopVirtualWorker(dest);
+                        throw e;
                     }
-                    dest.start();
-                    addSubscriptionsForDestination(context, dest);
                     destinations.put(destination, dest);
                     updateRegionDestCounts(destination, 1);
                     destinationMap.unsynchronizedPut(destination, dest);
@@ -174,6 +180,21 @@ public abstract class AbstractRegion implements Region {
         } finally {
             destinationsLock.writeLock().unlock();
         }
+    }
+
+    // Failure cleanup may hold the region lock. Signal without waiting: a worker can
+    // need that lock to route a message to a dead-letter queue before it exits.
+    static boolean stopVirtualWorker(Destination dest) {
+        while (dest instanceof org.apache.activemq.broker.region.DestinationFilter filter) {
+            dest = filter.getNext();
+        }
+        TaskRunner taskRunner = dest instanceof Queue queue ? queue.taskRunner
+                : dest instanceof Topic topic ? topic.getTaskRunner() : null;
+        if (taskRunner instanceof TaskRunner.Virtual runner) {
+            runner.requestShutdown();
+            return true;
+        }
+        return false;
     }
 
     public Map<ConsumerId, Subscription> getSubscriptions() {
@@ -288,19 +309,24 @@ public abstract class AbstractRegion implements Region {
         try {
             Destination dest = destinations.remove(destination);
             if (dest != null) {
-                updateRegionDestCounts(destination, -1);
+                try {
+                    updateRegionDestCounts(destination, -1);
 
-                // timeout<0 or we timed out, we now force any remaining
-                // subscriptions to un-subscribe.
-                for (Iterator<Subscription> iter = subscriptions.values().iterator(); iter.hasNext();) {
-                    Subscription sub = iter.next();
-                    if (sub.matches(destination)) {
-                        dest.removeSubscription(context, sub, 0l);
+                    // timeout<0 or we timed out, we now force any remaining
+                    // subscriptions to un-subscribe.
+                    for (Iterator<Subscription> iter = subscriptions.values().iterator(); iter.hasNext();) {
+                        Subscription sub = iter.next();
+                        if (sub.matches(destination)) {
+                            dest.removeSubscription(context, sub, 0l);
+                        }
                     }
-                }
-                destinationMap.unsynchronizedRemove(destination, dest);
-                if (dest instanceof Queue){
-                    ((Queue) dest).purge();
+                    destinationMap.unsynchronizedRemove(destination, dest);
+                    if (dest instanceof Queue){
+                        ((Queue) dest).purge();
+                    }
+                } catch (Exception | Error e) {
+                    stopVirtualWorker(dest);
+                    throw e;
                 }
                 dispose(context, dest);
                 DestinationInterceptor destinationInterceptor = broker.getDestinationInterceptor();
@@ -691,9 +717,18 @@ public abstract class AbstractRegion implements Region {
     }
 
     protected void dispose(ConnectionContext context, Destination dest) throws Exception {
-        dest.dispose(context);
-        dest.stop();
+        disposeDestination(context, dest);
         destinationFactory.removeDestination(dest);
+    }
+
+    protected final void disposeDestination(ConnectionContext context, Destination dest) throws Exception {
+        try {
+            dest.dispose(context);
+        } catch (Exception | Error e) {
+            stopVirtualWorker(dest);
+            throw e;
+        }
+        dest.stop();
     }
 
     @Override

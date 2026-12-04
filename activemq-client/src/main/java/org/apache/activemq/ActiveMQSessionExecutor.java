@@ -40,6 +40,8 @@ public class ActiveMQSessionExecutor implements Task {
     private final MessageDispatchChannel messageQueue;
     private boolean dispatchedBySessionPool;
     private volatile TaskRunner taskRunner;
+    // Guarded by the queue mutex so an aborted connection cleanup also blocks late virtual workers.
+    private boolean virtualWorkerStopped;
     private boolean startedOrWarnedThatNotStarted;
 
     ActiveMQSessionExecutor(ActiveMQSession session) {
@@ -105,8 +107,12 @@ public class ActiveMQSessionExecutor implements Task {
                                 if (!isRunning()) {
                                     return;
                                 }
-                                this.taskRunner = factory.createTaskRunner(this,
+                                TaskRunner runner = factory.createTaskRunner(this,
                                         "ActiveMQ Session: " + session.getSessionId());
+                                if (virtualWorkerStopped && runner instanceof TaskRunner.Virtual) {
+                                    return;
+                                }
+                                this.taskRunner = runner;
                             }
                             taskRunner = this.taskRunner;
                         }
@@ -182,6 +188,15 @@ public class ActiveMQSessionExecutor implements Task {
 
     boolean isRunning() {
         return messageQueue.isRunning();
+    }
+
+    void stopVirtualWorker() {
+        synchronized (messageQueue.getMutex()) {
+            virtualWorkerStopped = true;
+            if (taskRunner instanceof TaskRunner.Virtual runner) {
+                runner.requestShutdown();
+            }
+        }
     }
 
     void close() {

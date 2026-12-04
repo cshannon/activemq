@@ -221,7 +221,6 @@ public class VMTransport implements Transport, Task {
                     tr.shutdown(1);
                 } catch(Exception e) {
                 }
-                tr = null;
             }
 
             if (peer.transportListener != null) {
@@ -241,8 +240,9 @@ public class VMTransport implements Transport, Task {
             }
 
             // shutdown task runner factory
-            if (taskRunnerFactory != null) {
-                taskRunnerFactory.shutdownNow();
+            TaskRunnerFactory factory = taskRunnerFactory;
+            if (factory != null) {
+                factory.shutdownNow();
                 taskRunnerFactory = null;
             }
         }
@@ -326,11 +326,21 @@ public class VMTransport implements Transport, Task {
                     }
 
                     String name = "ActiveMQ VMTransport: " + toString();
-                    if (taskRunnerFactory == null) {
-                        taskRunnerFactory = new TaskRunnerFactory(name);
-                        taskRunnerFactory.init();
+                    TaskRunnerFactory factory = taskRunnerFactory;
+                    if (factory == null) {
+                        factory = new TaskRunnerFactory(name);
+                        factory.init();
+                        taskRunnerFactory = factory;
                     }
-                    taskRunner = result = taskRunnerFactory.createTaskRunner(this, name);
+                    taskRunner = result = factory.createTaskRunner(this, name);
+                    // Stop can miss a runner created after its snapshot. Recheck after publication.
+                    if (result instanceof TaskRunner.Virtual runner && disposed.get()) {
+                        runner.requestShutdown();
+                        taskRunner = null;
+                        taskRunnerFactory = null;
+                        factory.shutdownNow();
+                        throw new TransportDisposedIOException("The Transport has been disposed");
+                    }
                 }
             }
         }

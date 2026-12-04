@@ -766,6 +766,7 @@ public class ActiveMQConnection implements Connection, TopicConnection, QueueCon
                 }
             }
         } finally {
+            stopRemainingVirtualSessionWorkers();
             try {
                 if (executor != null) {
                     ThreadPoolUtils.shutdown(executor);
@@ -1671,9 +1672,13 @@ public class ActiveMQConnection implements Connection, TopicConnection, QueueCon
             advisoryConsumer = null;
         }
 
-        for (Iterator<ActiveMQSession> i = this.sessions.iterator(); i.hasNext();) {
-            ActiveMQSession s = i.next();
-            s.dispose();
+        try {
+            for (Iterator<ActiveMQSession> i = this.sessions.iterator(); i.hasNext();) {
+                ActiveMQSession s = i.next();
+                s.dispose();
+            }
+        } finally {
+            stopRemainingVirtualSessionWorkers();
         }
         for (Iterator<ActiveMQConnectionConsumer> i = this.connectionConsumers.iterator(); i.hasNext();) {
             ActiveMQConnectionConsumer c = i.next();
@@ -1695,6 +1700,14 @@ public class ActiveMQConnection implements Connection, TopicConnection, QueueCon
         }
 
         started.set(false);
+    }
+
+    private void stopRemainingVirtualSessionWorkers() {
+        // Successfully disposed sessions have already removed themselves. An
+        // aborted cleanup must not leave the remaining dispatch workers parked.
+        for (ActiveMQSession session : sessions) {
+            session.executor.stopVirtualWorker();
+        }
     }
 
     /**

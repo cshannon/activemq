@@ -41,6 +41,7 @@ public abstract class AbstractTempRegion extends AbstractRegion {
     private final int purgeTime;
     private Timer purgeTimer;
     private TimerTask purgeTask;
+    private boolean cacheStopped;
    
 
     /**
@@ -71,10 +72,22 @@ public abstract class AbstractTempRegion extends AbstractRegion {
        
     }
 
+    @Override
     public void stop() throws Exception {
-        super.stop();
-        if (purgeTimer != null) {
-            purgeTimer.cancel();
+        try {
+            super.stop();
+            if (purgeTimer != null) {
+                purgeTimer.cancel();
+            }
+        } finally {
+            if (doCacheTempDestinations) {
+                synchronized (this) {
+                    // Cached destinations aren't in the active region, so super.stop() misses them.
+                    // Close the cache to virtual workers under the same lock used to insert them.
+                    cacheStopped = true;
+                    cachedDestinations.values().removeIf(AbstractRegion::stopVirtualWorker);
+                }
+            }
         }
     }
 
@@ -93,27 +106,22 @@ public abstract class AbstractTempRegion extends AbstractRegion {
             Destination dest) throws Exception {
         // add to cache
         if (this.doCacheTempDestinations) {
+            if (cacheStopped && stopVirtualWorker(dest)) {
+                return;
+            }
             cachedDestinations.put(new CachedDestination(dest
                     .getActiveMQDestination()), dest);
         }else {
-            try {
-                dest.dispose(context);
-                dest.stop();
-            } catch (Exception e) {
-                LOG.warn("Failed to dispose of {}", dest, e);
-            }
+            doDispose(context, dest);
         }
     }
 
-    private void doDispose(Destination dest) {
-        ConnectionContext context = new ConnectionContext();
+    private void doDispose(ConnectionContext context, Destination dest) {
         try {
-            dest.dispose(context);
-            dest.stop();
+            disposeDestination(context, dest);
         } catch (Exception e) {
             LOG.warn("Failed to dispose of {}", dest, e);
         }
-
     }
 
     private synchronized void doPurge() {
@@ -125,7 +133,7 @@ public abstract class AbstractTempRegion extends AbstractRegion {
                 if ((key.timeStamp + purgeTime) < currentTime) {
                     Destination dest = cachedDestinations.remove(key);
                     if (dest != null) {
-                        doDispose(dest);
+                        doDispose(new ConnectionContext(), dest);
                     }
                 }
             }
