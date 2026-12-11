@@ -125,6 +125,12 @@ public class XARollbackOnlyOnAsyncExceptionTest {
                     ? assertThrows(XAException.class, () -> resource.commit(xid, true))
                     : assertThrows(XAException.class, () -> resource.prepare(xid));
             assertEquals(XAException.XA_RBROLLBACK, error.errorCode);
+            if (!onePhase) {
+                // Check before rollback(), which would clear even a stale connection entry.
+                assertThrows(XAException.class, () -> resource.prepare(xid));
+                assertEquals("no transaction remains on the connection", 0,
+                        broker.getTransportConnectors().get(0).getConnections().get(0).getActiveTransactionCount());
+            }
             assertBranchRemoved(resource, xid);
             if (acceptSecondSend) {
                 assertEquals("the branch's other send is not stored", 0, messages(ACCEPTED_QUEUE));
@@ -174,6 +180,7 @@ public class XARollbackOnlyOnAsyncExceptionTest {
             XATransactionId xid = xid(3);
             sendInBranch(session, resource, xid, true);
 
+            assertEquals(XAResource.XA_OK, resource.prepare(xid));
             assertEquals(XAResource.XA_OK, resource.prepare(xid));
             resource.commit(xid, false);
         }
