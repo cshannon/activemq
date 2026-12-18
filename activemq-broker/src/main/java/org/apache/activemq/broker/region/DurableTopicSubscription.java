@@ -69,6 +69,8 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
     private final AtomicBoolean active = new AtomicBoolean();
     // True while activate() runs. It goes over the topics that are attached when it gets to them,
     // so a topic that is attached meanwhile can be left out. add() then activates on that topic.
+    // Activation sets active before it clears this, so read this one first: a reader then never
+    // finds both false while an activation is completing.
     private volatile boolean activating;
     private final AtomicLong offlineTimestamp = new AtomicLong(-1);
     private final HashSet<MessageId> ackedAndPrepared = new HashSet<MessageId>();
@@ -134,7 +136,7 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
         }
         durableDestinations.put(destination.getActiveMQDestination(), destination);
 
-        if (active.get() || activating || keepDurableSubsActive) {
+        if (activating || active.get() || keepDurableSubsActive) {
             Topic topic = (Topic) destination;
             topic.activate(context, this);
             getSubscriptionStatistics().getEnqueues().add(pending.size());
@@ -366,8 +368,21 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
 
     @Override
     public void add(MessageReference node) throws Exception {
+        boolean activating = this.activating;
         if (!active.get() && !keepDurableSubsActive) {
-            return;
+            if (!activating) {
+                return;
+            }
+            // The cursor counts what the store holds when activation starts it, and reads the
+            // store again only while that count says there is more. Before the start it will
+            // find this message in the store. After it, the cursor has to be given the message,
+            // or it stays in the store until the next send or reconnect. Nothing goes to the
+            // client from here: dispatchPending() does nothing until the subscription is active.
+            synchronized (pendingLock) {
+                if (!active.get() && !((AbstractPendingMessageCursor) pending).isStarted()) {
+                    return;
+                }
+            }
         }
         super.add(node);
     }
