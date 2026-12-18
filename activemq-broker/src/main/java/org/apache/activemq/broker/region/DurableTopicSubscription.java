@@ -67,6 +67,9 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
     private boolean keepDurableSubsActive;
     private boolean enableMessageExpirationOnActiveDurableSubs;
     private final AtomicBoolean active = new AtomicBoolean();
+    // True while activate() runs. It goes over the topics that are attached when it gets to them,
+    // so a topic that is attached meanwhile can be left out. add() then activates on that topic.
+    private volatile boolean activating;
     private final AtomicLong offlineTimestamp = new AtomicLong(-1);
     private final HashSet<MessageId> ackedAndPrepared = new HashSet<MessageId>();
 
@@ -131,7 +134,7 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
         }
         durableDestinations.put(destination.getActiveMQDestination(), destination);
 
-        if (active.get() || keepDurableSubsActive) {
+        if (active.get() || activating || keepDurableSubsActive) {
             Topic topic = (Topic) destination;
             topic.activate(context, this);
             getSubscriptionStatistics().getEnqueues().add(pending.size());
@@ -193,6 +196,15 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
     }
 
     public void activate(SystemUsage memoryManager, ConnectionContext context, ConsumerInfo info, RegionBroker regionBroker) throws Exception {
+        activating = true;
+        try {
+            doActivate(memoryManager, context, info, regionBroker);
+        } finally {
+            activating = false;
+        }
+    }
+
+    private void doActivate(SystemUsage memoryManager, ConnectionContext context, ConsumerInfo info, RegionBroker regionBroker) throws Exception {
         if (!active.get()) {
             this.context = context;
             this.info = info;

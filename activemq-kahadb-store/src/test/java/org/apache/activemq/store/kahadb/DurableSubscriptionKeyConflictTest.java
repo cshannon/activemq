@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import jakarta.jms.Connection;
 import jakarta.jms.JMSException;
+import jakarta.jms.MessageConsumer;
 import jakarta.jms.MessageProducer;
 import jakarta.jms.Session;
 
@@ -111,6 +112,8 @@ public class DurableSubscriptionKeyConflictTest {
     private final AtomicReference<Pause> pauseReconnect = new AtomicReference<>();
     private final AtomicReference<Pause> pauseRemoval = new AtomicReference<>();
     private final AtomicReference<SubscriptionKey> removalPausedOn = new AtomicReference<>();
+    private final ActiveMQTopic pausedTopic = new ActiveMQTopic("reconnect.paused");
+    private final AtomicReference<Pause> pauseActivation = new AtomicReference<>();
     private BrokerService broker;
     private KahaDBPersistenceAdapter adapter;
     private ActiveMQConnectionFactory factory;
@@ -181,6 +184,12 @@ public class DurableSubscriptionKeyConflictTest {
                 return new ProxyTopicMessageStore(store) {
                     @Override
                     public SubscriptionInfo lookupSubscription(String clientId, String name) throws IOException {
+                        if (pausedTopic.equals(destination)) {
+                            Pause pause = pauseActivation.getAndSet(null);
+                            if (pause != null) {
+                                pause.pause();
+                            }
+                        }
                         SubscriptionInfo stored = super.lookupSubscription(clientId, name);
                         if (stored == null && rejectAfterStoreAdd.get() && otherClientId.equals(clientId)
                                 && otherSubscription.equals(name)) {
@@ -609,6 +618,46 @@ public class DurableSubscriptionKeyConflictTest {
             createOfflineSubscription(reconnecting.getClientId(), wildcard, reconnecting.getSubscriptionName());
             send(reconnectTopic, "recreated");
             assertReceived(reconnecting.getClientId(), reconnecting.getSubscriptionName(), wildcard, "recreated");
+        } finally {
+            pause.resume.countDown();
+            executor.shutdownNow();
+            if (connection.get() != null) {
+                connection.get().close();
+            }
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testTopicRecreatedDuringReconnectIsActivated() throws Exception {
+        // With keepDurableSubsActive a durable is activated on a topic whenever it is attached.
+        assumeFalse(keepDurableSubsActive);
+        var wildcard = new ActiveMQTopic("reconnect.*");
+        broker.getDestination(pausedTopic);
+        broker.getDestination(reconnectTopic);
+        createOfflineSubscription(otherClientId, wildcard, otherSubscription);
+
+        var pause = new Pause();
+        pauseActivation.set(pause);
+        var connection = new AtomicReference<Connection>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var subscriber = executor.submit(() -> {
+                connection.set(connect(otherClientId));
+                connection.get().start();
+                return connection.get().createSession(false, Session.AUTO_ACKNOWLEDGE)
+                        .createDurableSubscriber(wildcard, otherSubscription);
+            });
+            pause.entered.get(5, TimeUnit.SECONDS);
+            // The reconnect is activating the durable on its topics. Replace one of them meanwhile.
+            broker.getAdminView().removeTopic(reconnectTopic.getPhysicalName());
+            broker.getDestination(reconnectTopic);
+            pause.resume.countDown();
+            MessageConsumer consumer = subscriber.get(5, TimeUnit.SECONDS);
+
+            send(reconnectTopic, "recreated");
+            var message = consumer.receive(5000);
+            assertNotNull("Durable must receive from the topic that was recreated during its reconnect", message);
+            assertEquals("recreated", message.getBody(String.class));
         } finally {
             pause.resume.countDown();
             executor.shutdownNow();
