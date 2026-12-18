@@ -72,6 +72,11 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
     // Activation sets active before it clears this, so read this one first: a reader then never
     // finds both false while an activation is completing.
     private volatile boolean activating;
+    // Set when a persistent message arrives for this durable while activate() runs. Activation
+    // starts the cursor, which counts the store, before the durable is active, and until then
+    // the cursor is not given a message. Such a message may be in that count or not, so
+    // activation counts again when this is set.
+    private volatile boolean sentWhileActivating;
     private final AtomicLong offlineTimestamp = new AtomicLong(-1);
     private final HashSet<MessageId> ackedAndPrepared = new HashSet<MessageId>();
 
@@ -210,6 +215,8 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
         if (!active.get()) {
             this.context = context;
             this.info = info;
+            // The cursor is not started yet, so it will count what was sent up to here.
+            sentWhileActivating = false;
 
             LOG.debug("Activating {}", this);
             if (!keepDurableSubsActive) {
@@ -259,8 +266,23 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
                         topic.recoverRetroactiveMessages(context, this);
                     }
                 }
+                // add(MessageReference) sets sentWhileActivating before it reads active, and
+                // active is set here before sentWhileActivating is read. So a message that was
+                // left out because the durable was not active is always seen here. The cursor
+                // is then started again and counts the store as it is now, with that message
+                // in it once. Nothing has been dispatched since the cursor was started, and
+                // nothing can be until this lock is released.
+                this.active.set(true);
+                if (sentWhileActivating && !keepDurableSubsActive) {
+                    try {
+                        pending.stop();
+                        pending.start();
+                    } catch (Exception e) {
+                        this.active.set(false);
+                        throw e;
+                    }
+                }
             }
-            this.active.set(true);
             // The attach is accepted, there is nothing left to undo.
             addedStoreSubscriptions.clear();
             this.offlineTimestamp.set(-1);
@@ -368,21 +390,12 @@ public class DurableTopicSubscription extends PrefetchSubscription implements Us
 
     @Override
     public void add(MessageReference node) throws Exception {
-        boolean activating = this.activating;
+        if (activating && !keepDurableSubsActive && node.isPersistent()) {
+            // Before active is read below: see the end of doActivate().
+            sentWhileActivating = true;
+        }
         if (!active.get() && !keepDurableSubsActive) {
-            if (!activating) {
-                return;
-            }
-            // The cursor counts what the store holds when activation starts it, and reads the
-            // store again only while that count says there is more. Before the start it will
-            // find this message in the store. After it, the cursor has to be given the message,
-            // or it stays in the store until the next send or reconnect. Nothing goes to the
-            // client from here: dispatchPending() does nothing until the subscription is active.
-            synchronized (pendingLock) {
-                if (!active.get() && !((AbstractPendingMessageCursor) pending).isStarted()) {
-                    return;
-                }
-            }
+            return;
         }
         super.add(node);
     }

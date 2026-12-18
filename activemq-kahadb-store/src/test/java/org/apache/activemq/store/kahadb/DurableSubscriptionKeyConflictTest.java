@@ -58,14 +58,13 @@ import org.apache.activemq.broker.region.DestinationInterceptor;
 import org.apache.activemq.broker.region.DurableTopicSubscription;
 import org.apache.activemq.broker.region.RegionBroker;
 import org.apache.activemq.broker.region.Subscription;
+import org.apache.activemq.broker.region.TopicRegion;
 import org.apache.activemq.command.ActiveMQDestination;
 import org.apache.activemq.command.ActiveMQTopic;
 import org.apache.activemq.command.ConsumerId;
 import org.apache.activemq.command.ConsumerInfo;
-import org.apache.activemq.command.Message;
 import org.apache.activemq.command.SubscriptionInfo;
 import org.apache.activemq.store.DurableSubscriptionConflictException;
-import org.apache.activemq.store.ListenableFuture;
 import org.apache.activemq.store.ProxyTopicMessageStore;
 import org.apache.activemq.store.TopicMessageStore;
 import org.apache.activemq.util.SubscriptionKey;
@@ -119,8 +118,8 @@ public class DurableSubscriptionKeyConflictTest {
     private final Map<SubscriptionKey, Integer> removals = new ConcurrentHashMap<>();
     private final ActiveMQTopic pausedTopic = new ActiveMQTopic("reconnect.paused");
     private final AtomicReference<Pause> pauseActivation = new AtomicReference<>();
-    private final AtomicReference<Pause> pauseCursorStart = new AtomicReference<>();
-    private final AtomicReference<Thread> storedBy = new AtomicReference<>();
+    private final AtomicReference<Pause> pauseBeforeCursorCount = new AtomicReference<>();
+    private final AtomicReference<Pause> pauseAfterCursorCount = new AtomicReference<>();
     private BrokerService broker;
     private KahaDBPersistenceAdapter adapter;
     private ActiveMQConnectionFactory factory;
@@ -217,24 +216,20 @@ public class DurableSubscriptionKeyConflictTest {
 
                     @Override
                     public int getMessageCount(String clientId, String subscriberName) throws IOException {
+                        if (reconnectTopic.equals(destination)) {
+                            Pause pause = pauseBeforeCursorCount.getAndSet(null);
+                            if (pause != null) {
+                                pause.pause();
+                            }
+                        }
                         int count = super.getMessageCount(clientId, subscriberName);
                         if (reconnectTopic.equals(destination)) {
-                            Pause pause = pauseCursorStart.getAndSet(null);
+                            Pause pause = pauseAfterCursorCount.getAndSet(null);
                             if (pause != null) {
                                 pause.pause();
                             }
                         }
                         return count;
-                    }
-
-                    @Override
-                    public ListenableFuture<Object> asyncAddTopicMessage(ConnectionContext context, Message message,
-                            boolean canOptimizeHint) throws IOException {
-                        ListenableFuture<Object> stored = super.asyncAddTopicMessage(context, message, canOptimizeHint);
-                        if (reconnectTopic.equals(destination)) {
-                            storedBy.set(Thread.currentThread());
-                        }
-                        return stored;
                     }
 
                     @Override
@@ -683,6 +678,19 @@ public class DurableSubscriptionKeyConflictTest {
 
     @Test(timeout = 30000)
     public void testTopicRecreatedDuringReconnectIsActivated() throws Exception {
+        // The cursor has counted what the store holds on the recreated topic, and the durable
+        // is not active yet. What is sent now is not in that count.
+        assertSentDuringActivationIsDelivered(pauseAfterCursorCount);
+    }
+
+    @Test(timeout = 30000)
+    public void testMessageStoredBeforeCursorCountIsCountedOnce() throws Exception {
+        // The cursor is about to count what the store holds on the recreated topic. What is
+        // sent now is stored first, so it is in that count.
+        assertSentDuringActivationIsDelivered(pauseBeforeCursorCount);
+    }
+
+    private void assertSentDuringActivationIsDelivered(AtomicReference<Pause> pauseCursor) throws Exception {
         // With keepDurableSubsActive a durable is activated on a topic whenever it is attached.
         assumeFalse(keepDurableSubsActive);
         var wildcard = new ActiveMQTopic("reconnect.*");
@@ -692,7 +700,7 @@ public class DurableSubscriptionKeyConflictTest {
 
         var activation = new Pause();
         pauseActivation.set(activation);
-        var cursorStart = new Pause();
+        var cursor = new Pause();
         var connection = new AtomicReference<Connection>();
         var executor = Executors.newFixedThreadPool(2);
         try {
@@ -706,32 +714,30 @@ public class DurableSubscriptionKeyConflictTest {
             // The reconnect is activating the durable on its topics. Replace one of them meanwhile.
             broker.getAdminView().removeTopic(reconnectTopic.getPhysicalName());
             broker.getDestination(reconnectTopic);
-            pauseCursorStart.set(cursorStart);
+            pauseCursor.set(cursor);
             activation.resume.countDown();
 
-            cursorStart.entered.get(5, TimeUnit.SECONDS);
-            // The cursor has counted what the store holds on the recreated topic, and the durable
-            // is not active yet. What is sent now is not in that count.
-            var publisher = executor.submit(() -> {
+            cursor.entered.get(5, TimeUnit.SECONDS);
+            // The send is stored and dispatched while the activation is paused. It must not wait.
+            executor.submit(() -> {
                 send(reconnectTopic, "recreated");
                 return null;
-            });
-            // The send is stored, then its dispatch either passes the durable or waits for it.
-            assertTrue("Send must get to the durable while its activation is paused", Wait.waitFor(() -> {
-                Thread sender = storedBy.get();
-                return publisher.isDone() || sender != null && sender.getState() == Thread.State.BLOCKED;
-            }, 5000, 10));
-            cursorStart.resume.countDown();
+            }).get(5, TimeUnit.SECONDS);
+            cursor.resume.countDown();
             MessageConsumer consumer = subscriber.get(5, TimeUnit.SECONDS);
-            publisher.get(5, TimeUnit.SECONDS);
 
             // No second send and no reconnect: the same consumer must get the message.
             var message = consumer.receive(5000);
             assertNotNull("Durable must receive what was sent to the recreated topic during its reconnect", message);
             assertEquals("recreated", message.getBody(String.class));
+
+            var durable = ((TopicRegion) ((RegionBroker) broker.getRegionBroker()).getTopicRegion())
+                    .lookupSubscription(otherSubscription, otherClientId);
+            assertTrue("Cursor must count the message once, pending: " + durable.getPendingQueueSize(),
+                    Wait.waitFor(() -> durable.getPendingQueueSize() == 0, 5000, 10));
         } finally {
             activation.resume.countDown();
-            cursorStart.resume.countDown();
+            cursor.resume.countDown();
             executor.shutdownNow();
             if (connection.get() != null) {
                 connection.get().close();
