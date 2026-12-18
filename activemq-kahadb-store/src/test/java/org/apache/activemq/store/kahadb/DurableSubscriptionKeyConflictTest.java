@@ -30,8 +30,10 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -112,6 +114,7 @@ public class DurableSubscriptionKeyConflictTest {
     private final AtomicReference<Pause> pauseReconnect = new AtomicReference<>();
     private final AtomicReference<Pause> pauseRemoval = new AtomicReference<>();
     private final AtomicReference<SubscriptionKey> removalPausedOn = new AtomicReference<>();
+    private final Map<SubscriptionKey, Integer> removals = new ConcurrentHashMap<>();
     private final ActiveMQTopic pausedTopic = new ActiveMQTopic("reconnect.paused");
     private final AtomicReference<Pause> pauseActivation = new AtomicReference<>();
     private BrokerService broker;
@@ -156,6 +159,7 @@ public class DurableSubscriptionKeyConflictTest {
                     public void removeSubscription(ConnectionContext context, Subscription subscription,
                             long lastDeliveredSequenceId) throws Exception {
                         if (subscription instanceof DurableTopicSubscription durable) {
+                            removals.merge(durable.getSubscriptionKey(), 1, Integer::sum);
                             Pause pause = pauseRemoval.getAndSet(null);
                             if (pause != null) {
                                 removalPausedOn.set(durable.getSubscriptionKey());
@@ -625,6 +629,30 @@ public class DurableSubscriptionKeyConflictTest {
                 connection.get().close();
             }
         }
+    }
+
+    @Test(timeout = 30000)
+    public void testTopicRemovalDetachesEachDurableOnce() throws Exception {
+        var wildcard = new ActiveMQTopic("reconnect.*");
+        var restored = new SubscriptionKey("removal-restored", "restored");
+        var offline = new SubscriptionKey("removal-offline", "offline");
+        var connected = new SubscriptionKey("removal-connected", "connected");
+        broker.getDestination(reconnectTopic);
+        createOfflineSubscription(restored.getClientId(), wildcard, restored.getSubscriptionName());
+        // After a restart this durable is not registered under a consumer id.
+        stopBroker();
+        startBroker();
+        // These two are registered: one has disconnected, the other is still connected.
+        createOfflineSubscription(offline.getClientId(), reconnectTopic, offline.getSubscriptionName());
+        try (Connection connection = connect(connected.getClientId())) {
+            connection.createSession(false, Session.AUTO_ACKNOWLEDGE)
+                    .createDurableSubscriber(wildcard, connected.getSubscriptionName());
+            removals.clear();
+            broker.getAdminView().removeTopic(reconnectTopic.getPhysicalName());
+        }
+
+        assertEquals("A destination wrapper must see each durable removed once",
+                Map.of(restored, 1, offline, 1, connected, 1), removals);
     }
 
     @Test(timeout = 30000)
