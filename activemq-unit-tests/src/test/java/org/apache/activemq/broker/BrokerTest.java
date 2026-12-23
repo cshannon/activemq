@@ -451,12 +451,76 @@ public class BrokerTest extends BrokerTestSupport {
         }
     }
 
+    public void initCombosForTestTransactedAckRangeIsRemovedOnCommit() {
+        addCombinationValues("destinationType",
+                new Object[] {ActiveMQDestination.QUEUE_TYPE, ActiveMQDestination.TOPIC_TYPE});
+    }
+
+    public void testTransactedAckRangeIsRemovedOnCommit() throws Exception {
+        ActiveMQDestination destination = ActiveMQDestination.createDestination("transactedAckRange", destinationType);
+        StubConnection connection = createConnection();
+        try {
+            ConnectionInfo connectionInfo = createConnectionInfo();
+            SessionInfo sessionInfo = createSessionInfo(connectionInfo);
+            ProducerInfo producerInfo = createProducerInfo(sessionInfo);
+            connection.send(connectionInfo);
+            connection.send(sessionInfo);
+            connection.send(producerInfo);
+            ConsumerInfo consumerInfo = createConsumerInfo(sessionInfo, destination);
+            connection.request(consumerInfo);
+
+            List<Message> received = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                connection.request(createMessage(producerInfo, destination));
+                Message message = receiveMessage(connection);
+                assertNotNull(message);
+                received.add(message);
+            }
+
+            var brokerDestination = broker.getDestination(destination);
+            var subscription = brokerDestination.getConsumers().get(0);
+            var statistics = brokerDestination.getDestinationStatistics();
+
+            waitForInflight(subscription, 6);
+
+            // A rollback leaves every message in flight.
+            LocalTransactionId rolledBack = createLocalTransaction(sessionInfo);
+            connection.send(createBeginTransaction(connectionInfo, rolledBack));
+            connection.request(createTransactedAckRange(consumerInfo, received, rolledBack));
+            assertEquals(6, subscription.getDispatchedQueueSize());
+            connection.request(createRollbackTransaction(connectionInfo, rolledBack));
+            assertEquals(6, subscription.getDispatchedQueueSize());
+            assertEquals(6, statistics.getInflight().getCount());
+            assertEquals(0, statistics.getDequeues().getCount());
+
+            // A commit removes only the acked range.
+            LocalTransactionId committed = createLocalTransaction(sessionInfo);
+            connection.send(createBeginTransaction(connectionInfo, committed));
+            connection.request(createTransactedAckRange(consumerInfo, received, committed));
+            assertEquals(6, subscription.getDispatchedQueueSize());
+            connection.request(createCommitTransaction1Phase(connectionInfo, committed));
+            assertEquals(3, subscription.getDispatchedQueueSize());
+            assertEquals(3, statistics.getInflight().getCount());
+            assertEquals(3, statistics.getDequeues().getCount());
+        } finally {
+            connection.stop();
+        }
+    }
+
     // The broker updates the in-flight statistics after it sends a message, so a test can get the
     // message before they change. The message size is the last one to be updated.
     private void waitForInflight(Subscription subscription, int count) throws Exception {
         var inflightSize = subscription.getSubscriptionStatistics().getInflightMessageSize();
         assertTrue("in-flight statistics updated",
                 Wait.waitFor(() -> inflightSize.getCount() == count, maxWait, 10));
+    }
+
+    private MessageAck createTransactedAckRange(ConsumerInfo consumerInfo, List<Message> received,
+            LocalTransactionId txid) {
+        MessageAck ack = createAck(consumerInfo, received.get(3), 3, MessageAck.STANDARD_ACK_TYPE);
+        ack.setFirstMessageId(received.get(1).getMessageId());
+        ack.setTransactionId(txid);
+        return ack;
     }
 
     public void initCombosForTestTransactedAckWithPrefetchOfOne() {
