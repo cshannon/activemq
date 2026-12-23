@@ -404,6 +404,53 @@ public class BrokerTest extends BrokerTestSupport {
         }
     }
 
+    public void initCombosForTestIndividualAckOutOfOrder() {
+        addCombinationValues("destinationType",
+                new Object[] {ActiveMQDestination.QUEUE_TYPE, ActiveMQDestination.TOPIC_TYPE});
+    }
+
+    public void testIndividualAckOutOfOrder() throws Exception {
+        ActiveMQDestination destination = ActiveMQDestination.createDestination("individualAck", destinationType);
+        StubConnection connection = createConnection();
+        try {
+            ConnectionInfo connectionInfo = createConnectionInfo();
+            SessionInfo sessionInfo = createSessionInfo(connectionInfo);
+            ProducerInfo producerInfo = createProducerInfo(sessionInfo);
+            connection.send(connectionInfo);
+            connection.send(sessionInfo);
+            connection.send(producerInfo);
+            ConsumerInfo consumerInfo = createConsumerInfo(sessionInfo, destination);
+            connection.request(consumerInfo);
+
+            List<Message> received = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                connection.request(createMessage(producerInfo, destination));
+                Message message = receiveMessage(connection);
+                assertNotNull(message);
+                received.add(message);
+            }
+
+            var brokerDestination = broker.getDestination(destination);
+            var subscription = brokerDestination.getConsumers().get(0);
+            var statistics = brokerDestination.getDestinationStatistics();
+            waitForInflight(subscription, 4);
+            long messageSize = subscription.getInFlightMessageSize() / 4;
+
+            // Each ack must remove its own message and leave the others in flight.
+            int left = 4;
+            for (int i : new int[] {2, 0, 3, 1}) {
+                connection.request(createAck(consumerInfo, received.get(i), 1, MessageAck.INDIVIDUAL_ACK_TYPE));
+                left--;
+                assertEquals(left, subscription.getDispatchedQueueSize());
+                assertEquals(left, statistics.getInflight().getCount());
+                assertEquals(4 - left, statistics.getDequeues().getCount());
+                assertEquals(messageSize * left, subscription.getInFlightMessageSize());
+            }
+        } finally {
+            connection.stop();
+        }
+    }
+
     // The broker updates the in-flight statistics after it sends a message, so a test can get the
     // message before they change. The message size is the last one to be updated.
     private void waitForInflight(Subscription subscription, int count) throws Exception {
