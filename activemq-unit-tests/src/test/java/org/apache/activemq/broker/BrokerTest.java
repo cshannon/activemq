@@ -30,6 +30,7 @@ import org.apache.activemq.command.ActiveMQDestination;
 import org.apache.activemq.command.ActiveMQQueue;
 import org.apache.activemq.command.ActiveMQTopic;
 import org.apache.activemq.command.ConnectionInfo;
+import org.apache.activemq.command.ConsumerId;
 import org.apache.activemq.command.ConsumerInfo;
 import org.apache.activemq.command.LocalTransactionId;
 import org.apache.activemq.command.Message;
@@ -292,6 +293,44 @@ public class BrokerTest extends BrokerTestSupport {
     }
 
     
+    public void testQueueRotationWithinOneDispatch() throws Exception {
+        ActiveMQQueue destination = new ActiveMQQueue("QUEUE.ROTATION.BATCH");
+        Queue queue = (Queue) broker.getDestination(destination);
+        // Hold the messages until all consumers are there, so that one dispatch sends them all.
+        queue.setConsumersBeforeDispatchStarts(3);
+        queue.setTimeBeforeDispatchStarts(10000);
+        StubConnection connection = createConnection();
+        try {
+            ConnectionInfo connectionInfo = createConnectionInfo();
+            SessionInfo sessionInfo = createSessionInfo(connectionInfo);
+            ProducerInfo producerInfo = createProducerInfo(sessionInfo);
+            connection.send(connectionInfo);
+            connection.send(sessionInfo);
+            connection.send(producerInfo);
+            for (int i = 0; i < 9; i++) {
+                connection.request(createMessage(producerInfo, destination));
+            }
+
+            List<ConsumerId> consumers = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                ConsumerInfo consumer = createConsumerInfo(sessionInfo, destination);
+                connection.request(consumer);
+                consumers.add(consumer.getConsumerId());
+            }
+
+            for (int i = 0; i < 9; i++) {
+                Object command;
+                do {
+                    command = connection.getDispatchQueue().poll(maxWait, TimeUnit.MILLISECONDS);
+                } while (command != null && !(command instanceof MessageDispatch));
+                assertNotNull("No dispatch for message " + i, command);
+                assertEquals("message " + i, consumers.get(i % 3), ((MessageDispatch) command).getConsumerId());
+            }
+        } finally {
+            connection.stop();
+        }
+    }
+
     public void testQueueRotationStaysWithinPriorityBand() throws Exception {
         assertQueueRotation(true, null, 1, 2, 1, 2, 0, 0);
     }
