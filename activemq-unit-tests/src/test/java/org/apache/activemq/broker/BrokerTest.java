@@ -24,6 +24,7 @@ import jakarta.jms.DeliveryMode;
 
 import junit.framework.Test;
 
+import org.apache.activemq.broker.region.Subscription;
 import org.apache.activemq.command.ActiveMQDestination;
 import org.apache.activemq.command.ActiveMQQueue;
 import org.apache.activemq.command.ActiveMQTopic;
@@ -36,6 +37,7 @@ import org.apache.activemq.command.ProducerInfo;
 import org.apache.activemq.command.RemoveInfo;
 import org.apache.activemq.command.SessionInfo;
 import org.apache.activemq.test.annotations.ParallelTest;
+import org.apache.activemq.util.Wait;
 import org.junit.experimental.categories.Category;
 
 
@@ -374,6 +376,7 @@ public class BrokerTest extends BrokerTestSupport {
             var brokerDestination = broker.getDestination(destination);
             var subscription = brokerDestination.getConsumers().get(0);
             var statistics = brokerDestination.getDestinationStatistics();
+            waitForInflight(subscription, 10);
             long initialSize = subscription.getInFlightMessageSize();
             assertTrue(initialSize > 0);
             assertEquals(10, statistics.getInflight().getCount());
@@ -399,6 +402,14 @@ public class BrokerTest extends BrokerTestSupport {
         } finally {
             connection.stop();
         }
+    }
+
+    // The broker updates the in-flight statistics after it sends a message, so a test can get the
+    // message before they change. The message size is the last one to be updated.
+    private void waitForInflight(Subscription subscription, int count) throws Exception {
+        var inflightSize = subscription.getSubscriptionStatistics().getInflightMessageSize();
+        assertTrue("in-flight statistics updated",
+                Wait.waitFor(() -> inflightSize.getCount() == count, maxWait, 10));
     }
 
     public void initCombosForTestTransactedAckWithPrefetchOfOne() {
