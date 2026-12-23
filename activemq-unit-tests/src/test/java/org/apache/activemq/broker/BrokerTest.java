@@ -296,9 +296,7 @@ public class BrokerTest extends BrokerTestSupport {
     public void testQueueRotationWithinOneDispatch() throws Exception {
         ActiveMQQueue destination = new ActiveMQQueue("QUEUE.ROTATION.BATCH");
         Queue queue = (Queue) broker.getDestination(destination);
-        // Hold the messages until all consumers are there, so that one dispatch sends them all.
-        queue.setConsumersBeforeDispatchStarts(3);
-        queue.setTimeBeforeDispatchStarts(10000);
+        queue.pauseDispatch();
         StubConnection connection = createConnection();
         try {
             ConnectionInfo connectionInfo = createConnectionInfo();
@@ -317,6 +315,10 @@ public class BrokerTest extends BrokerTestSupport {
                 connection.request(consumer);
                 consumers.add(consumer.getConsumerId());
             }
+
+            // Page the entire backlog while paused so one dispatch sees all nine messages.
+            queue.iterate();
+            queue.resumeDispatch();
 
             for (int i = 0; i < 9; i++) {
                 Object command;
